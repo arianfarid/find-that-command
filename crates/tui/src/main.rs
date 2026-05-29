@@ -18,6 +18,24 @@ use zerocopy::IntoBytes;
 
 const DB_NAME: &str = "clinls.db";
 
+struct SearchParams {
+    k: i64,
+    rrf_k: f64,
+    weight_fts: f64,
+    weight_vec: f64,
+}
+
+impl Default for SearchParams {
+    fn default() -> Self {
+        Self {
+            k: 20,
+            rrf_k: 30.0,
+            weight_fts: 0.3,
+            weight_vec: 2.0,
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     ratatui::run(|terminal| App::default().run(terminal))
 }
@@ -25,7 +43,7 @@ fn main() -> io::Result<()> {
 #[derive(Debug, Default)]
 pub struct App {
     input: String,
-    results: Vec<(i64, f64, String)>,
+    results: Vec<String>,
     list_state: ListState,
     exit: bool,
     error: Option<String>,
@@ -86,7 +104,7 @@ impl App {
         let items: Vec<ListItem> = self
             .results
             .iter()
-            .map(|(_, _, cmd)| ListItem::new(cmd.as_str()))
+            .map(|cmd| ListItem::new(cmd.as_str()))
             .collect();
 
         let list = List::new(items)
@@ -112,13 +130,13 @@ impl App {
             KeyCode::Up => self.list_state.select_previous(),
             KeyCode::Down => self.list_state.select_next(),
             KeyCode::Esc => self.exit = true,
-            KeyCode::Char(c) => self.input.push(c),
             KeyCode::Char('u') if key_event.modifiers == KeyModifiers::CONTROL => {
                 self.input.clear();
             }
+            KeyCode::Char(c) => self.input.push(c),
             KeyCode::Tab => {
                 if let Some(selected) = self.list_state.selected() {
-                    if let Some((_, _, cmd)) = self.results.get(selected) {
+                    if let Some(cmd) = self.results.get(selected) {
                         let mut clipboard =
                             arboard::Clipboard::new().expect("could not open clipboard");
                         clipboard.set_text(cmd.clone()).expect("could not copy");
@@ -144,7 +162,7 @@ impl App {
         }
     }
 
-    fn do_query(&mut self) -> Result<Vec<(i64, f64, String)>, Box<dyn std::error::Error>> {
+    fn do_query(&mut self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         unsafe {
             sqlite3_auto_extension(Some(std::mem::transmute(sqlite3_vec_init as *const ())));
         }
@@ -169,23 +187,53 @@ impl App {
             .expect("Could not embed");
         let bytes = embedding[0].as_bytes();
 
+        let params = SearchParams::default();
+
         let mut stmt = db.prepare(
-            "SELECT v.rowid, v.distance, h.command
-             FROM vec_commands_history v
-             JOIN commands_history h ON h.rowid = v.rowid
-             WHERE v.embedding MATCH ?
-             AND k = 20
-             ORDER BY v.distance ASC
-             LIMIT 20",
+            "WITH vec_matches AS (
+                SELECT
+                    rowid,
+                    row_number() OVER (ORDER BY distance) AS rank_number,
+                    distance
+                FROM vec_commands_history
+                WHERE embedding MATCH :embedding
+                AND k = :k
+            ),
+            fts_matches AS (
+                SELECT
+                    rowid,
+                    row_number() OVER (ORDER BY rank) AS rank_number,
+                    rank AS score
+                FROM fts_commands_history
+                WHERE command MATCH :query
+                LIMIT :k
+            ),
+            final AS (
+                SELECT
+                    h.command,
+                    (
+                        coalesce(1.0 / (:rrf_k + fts_matches.rank_number), 0.0) * :weight_fts +
+                        coalesce(1.0 / (:rrf_k + vec_matches.rank_number), 0.0) * :weight_vec
+                    ) AS combined_rank
+                FROM fts_matches
+                FULL OUTER JOIN vec_matches ON vec_matches.rowid = fts_matches.rowid
+                JOIN commands_history h ON h.rowid = coalesce(fts_matches.rowid, vec_matches.rowid)
+                ORDER BY combined_rank DESC
+            )
+            SELECT * FROM final",
         )?;
 
-        let rows = stmt.query_map([bytes], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            rusqlite::named_params! {
+                ":embedding": bytes,
+                ":k": params.k,
+                ":query": self.input.as_str(),
+                ":rrf_k": params.rrf_k,
+                ":weight_fts": params.weight_fts,
+                ":weight_vec": params.weight_vec,
+            },
+            |row| row.get::<_, String>(0),
+        )?;
 
         Ok(rows.filter_map(|r| r.ok()).collect())
     }

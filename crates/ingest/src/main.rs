@@ -25,6 +25,18 @@ fn main() -> Result<()> {
     )?;
 
     db.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS fts_commands_history using fts5(
+            command, content='commands_history', content_rowid='id'
+        )",
+        (),
+    )?;
+
+    db.execute(
+        "INSERT INTO fts_commands_history (rowid, command) SELECT rowid, command FROM commands_history",
+        (),
+    )?;
+
+    db.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS vec_commands_history USING vec0(
             embedding float[384]
         )",
@@ -36,10 +48,15 @@ fn main() -> Result<()> {
         "INSERT OR IGNORE INTO commands_history (command) VALUES (?)",
         [&command],
     )?;
-    let rowid = db.last_insert_rowid();
     if db.changes() == 0 {
         return Ok(());
     }
+    let rowid = db.last_insert_rowid();
+
+    db.execute(
+        "INSERT INTO fts_commands_history (rowid, command) VALUES (?, ?)",
+        rusqlite::params![rowid, &command],
+    )?;
     let cache_dir = dirs::home_dir()
         .expect("could not find home dir")
         .join(".cache/fastembed");
